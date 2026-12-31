@@ -46,10 +46,10 @@ flowchart LR
 
 | 节点 | 运行环境 | 核心职责 | 持久化存储 |
 |---|---|---|---|
-| `controller` | ESP32（见 `water_station` PCB v3.1 / `wst_controller`） | 采样泵/继电器控制、3 通道热脉冲传感采集、状态上报、接收控制/配置指令、本地短时事件缓冲；**仅在远程调试时按需直连公网 MQTT 推送 `up/sensor`** | NVS（配置、Broker 调试凭据）+ 环形内存/小缓冲 |
-| `camera` (`role=master`) | ESP32-CAM + TF 卡 | 自身抓拍、**串行**拉取 `slave_camera` JPEG、TF 卡照片与离线事件队列暂存、局域网 HTTP REST + WebSocket 服务、**现场唯一公网 MQTT 网关** | **TF 卡**（各 `cam_id` JPEG + JSONL 补传队列） |
-| `camera` (`role=slave`) | ESP32-CAM（无 TF 卡） | 仅负责图像抓拍，响应 `master_camera` 的 `GET /api/v1/capture`；与 `master` 共用同一套固件，经 NVS `role` / `cam_id` 区分 | NVS（WiFi、`cam_id`、`role`） |
-| `customer_desktop` | Windows 桌面端 | **本地永久数据归档中心**、历史照片与日志检索、实时监控、现场控制与参数下发 | 本地磁盘（SQLite/CSV + 照片目录） |
+| `controller` | ESP32（见 `water_station` PCB v3.1 / `wst_controller`） | 采样泵/继电器控制、3 通道热脉冲传感采集、状态上报、接收控制/配置指令、本地短时事件缓冲；启动后向 `master_addr` 自注册；**仅在远程调试时按需用自身 NVS 凭据直连公网 MQTT 推送 `up/sensor`** | NVS（配置、独立 Broker 调试凭据、`master_addr`）+ 环形内存/小缓冲 |
+| `camera` (`role=master`) | **AI-Thinker ESP32-CAM** + TF 卡（强制 **SD_MMC 1-bit 模式**，释放 GPIO4 给闪光灯） | 自身抓拍、**串行**拉取 `slave_camera` JPEG、TF 卡 `realtime/` 与 `archive/` 管理、局域网 HTTP REST + WebSocket（并发 ≤ 2）、**现场日常唯一公网 MQTT 网关** | **TF 卡**（`realtime/` 单快照 + `archive/` 历史照片与事件 JSONL） |
+| `camera` (`role=slave`) | **AI-Thinker ESP32-CAM**（无 TF 卡） | 启动后向 `master_addr` 自注册，仅负责图像抓拍并响应 `GET /api/v1/capture`；与 `master` 共用同一套固件，经 NVS `role` / `cam_id` 区分 | NVS（WiFi、`cam_id`、`role`、`master_addr`） |
+| `customer_desktop` | Windows 桌面端 | **本地永久数据归档中心**（纯内网 HTTP + WS 直连单台 `master_camera`，**无 MQTT 依赖**）、历史照片与日志检索、离线无 NTP 照片按本地时间重命名归档、实时监控与控制下发 | 本地磁盘（SQLite/CSV + 照片目录） |
 | `customer_android` | Android | 远程查看站点状态、最新照片与历史记录、下发控制指令与采样参数 | 轻量本地缓存 |
 | `admin_android` | Android | 管理/调试端：重启、指令回执、按需开启/订阅 1Hz 热脉冲调试遥测 | 轻量本地缓存 |
 
@@ -63,17 +63,17 @@ flowchart LR
 - `controller` 定期向 `master_camera` 推送最新状态快照与关键事件。
 - `master_camera` 将所有镜头的 JPEG 照片及事件记录写入 TF 卡，标记同步状态（`desktop_synced=false`、`cloud_synced=false`）。
 
-### L2：`customer_desktop` 加入（本地永久归档）
-- `customer_desktop` 通过局域网（mDNS 或固定 IP / 配置项）连接 `camera`：
-  - 建立 **WebSocket** 获取实时状态与拍照事件通知；
-  - 通过 **HTTP REST** 增量拉取未归档的 JPEG 照片与历史日志，写入本地永久存储后向 `camera` 确认游标（`ack`），便于安全清理 TF 卡过期空间。
-- 现场操作员可直接通过 `customer_desktop` 下发控制与参数，由 `camera` 透传给 `controller`。
+### L2：`customer_desktop` 加入（本地永久归档，支持跨路由器直连）
+- `customer_desktop` 通过配置的 `master_addr`（支持跨路由器三层直连，不依赖 mDNS）连接 `master_camera`，**彻底移除 MQTT 依赖**：
+  - 建立 **WebSocket**（`master` 限制并发 ≤ 2）获取实时状态与拍照事件通知；
+  - 通过 **HTTP REST** 增量拉取未归档的 JPEG 照片与历史日志（若 `ts_valid=false` 则按桌面端本地时间重命名），完整写入本地磁盘并 `fsync` 后向 `master_camera` 确认游标（`ack`），触发 `master_camera` 立即删除 TF 卡 `archive/` 对应文件。
+- 现场操作员可直接通过 `customer_desktop` 下发控制与参数，由 `master_camera` 透传给 `controller`。
 
 ### L3：公网 MQTT Server 加入（远程桥接）
-- `camera` 作为现场唯一公网 MQTT 网关，维持与公网 Broker 的连接：
-  - **上行**：将本地状态、事件/ACK、照片（或缩略图）桥接到 `w/{station}/up/*`；
-  - **下行**：订阅 `w/{station}/down/cmd` 与 `w/{station}/down/config`，校验后经局域网 HTTP 转发给 `controller`（或由 `camera` 自身执行拍照/重启）；
-  - **断网补传**：公网断开期间，`camera` 将待上报事件写入 TF 卡 spool 队列；重连后按 FIFO 补传，状态 topic 以最新快照为准（Retain 覆盖）。
+- `master_camera` 作为现场唯一公网 MQTT 网关，维持与公网 Broker 的连接（附带 `w/{station}/up/online` 遗嘱）：
+  - **上行**：将本地状态、单次终态回执（QoS 1）与最新预览照片（QoS 0 Retain）桥接到 `w/{station}/up/*`；
+  - **下行**：QoS 1 订阅 `w/{station}/down/cmd` 与 `w/{station}/down/config`，经跨线程队列入主循环并按 `cmd_id` 去重后，转发给 `controller` 或由自身执行；
+  - **断网恢复**：公网断开期间，`realtime/` 仅覆盖保留最新状态与每个 `cam_id` 的最新一张照片快照（不建历史 spool 队列）；重连后补发最新快照，状态待 `PUBACK` 确认后删除，历史全量数据仍由 `archive/` 交付 `customer_desktop`。
 
 ### L4：手机端加入（`customer_android` / `admin_android`）
 - 手机端只与公网 MQTT Broker 交互（`admin_android` 可选支持局域网直连 `camera` 调试）。
@@ -101,24 +101,25 @@ flowchart LR
 ```text
 /tf/
 ├── realtime/                      # ① 实时类（发给 Public MQTT Server）
-│   ├── status.json                # 仅保留最后一个有效快照；发布成功后即删除
+│   ├── status.json                # 仅保留最后一个有效快照；收到 PUBACK 后即删除
 │   └── photo_{cam_id}.jpg         # 每个 cam_id 仅保留最新一张快照；发布成功后即删除
 └── archive/                       # ② 归档类（给 customer_desktop 永久保存）
+    ├── photos_index.jsonl         # 照片元数据索引（.tmp/.bak 原子重写与开机恢复）
     ├── photos/
     │   └── {cam_id}/
     │       └── {photo_id}_{ts}.jpg
     └── events/
-        └── {YYYYMMDD}.jsonl       # 按天滚动的事件/采样日志
+        └── events.jsonl           # 单文件事件日志（状态变化即记，相同心跳 ≥5 分钟限频；.tmp/.bak 原子重写）
 ```
 
 1. **实时类（`realtime/`）—— 单快照、发完即删**
    - 仅用于桥接 Public MQTT Server；断网期间新快照直接覆盖旧快照，**不排队、不留历史**。
-   - 一旦成功发布到 Public MQTT Server，立即删除对应快照文件。
+   - 状态快照（QoS 1）在收到 Broker `PUBACK` 后由主循环删除；照片快照（QoS 0）发布成功后即删。
 2. **归档类（`archive/`）—— 未取走全保留、取走校验即删**
-   - `customer_desktop` 未开机/未取走前，所有历史照片与日志全部保留。
-   - `customer_desktop` 逐批拉取、完整写入本地磁盘并 `fsync` 后发送 `ack`（游标/文件列表），`master_camera` 校验后**立即删除**对应文件，不留冗余副本。
-3. **满盘兜底（FIFO + 告警）**
-   - 剩余空间 `< 10%` 或 `< 50MB` 时，按 FIFO 删除最旧的 `archive/` 文件（优先保证最新采集落盘），并通过 `up/status` 推送 `tf_warn` 告警。
+   - `customer_desktop` 未开机/未取走前，所有历史照片与限频事件日志全部保留。
+   - `customer_desktop` 按 `photo_id` 升序逐批拉取、校验字节数 `== size` 并 `fsync` 后发送连续游标 `ack`（`last_photo_id` / `last_event_id`），`master_camera` 原子更新索引后再删除对应文件。
+3. **满盘兜底（批量 FIFO + 事件截断 + 告警）**
+   - 剩余空间 `< 10%` 或 `< 50MB` 时（空间查询结果缓存 30s 避免频繁扫 FAT），先按批次（每次 16 张、单次原子重写索引）FIFO 删除最旧的 `archive/photos/` 文件；若无照片可删仍空间不足，则截断最旧一半 `events.jsonl`，并通过 `up/status` 推送 `tf_warn` 告警。
 
 ---
 
@@ -129,4 +130,10 @@ flowchart LR
 - **为何由 `camera` 而非 `desktop` 做公网网关？**
   避免要求 `customer_desktop` 24 小时开机；且 `camera` 自带 TF 卡，天然适合承担离线缓存队列与照片上传。
 - **为何 `up/sensor` 采用“平时关闭、调试按需直连”？**
-  平时保持 `master_camera` 为唯一公网网关与唯一控制入口（避免双主）；仅在 `admin_android` 下发 `sensor_start` 时，由 `controller` 临时直连公网 MQTT 推 1Hz 热脉冲遥测，`sensor_stop` 或超时即断开。这样既不拖累 `master_camera` 拍照/TF 卡带宽，又不消耗日常长连接开销。
+  平时保持 `master_camera` 为唯一公网网关与唯一控制入口（避免双主）；仅在 `admin_android` 下发 `sensor_start` 时，由 `controller` 使用其 NVS 中独立保存的 MQTT 凭据临时直连公网 MQTT 推 1Hz 热脉冲遥测，`sensor_stop` 或超时即断开。这样既不拖累 `master_camera` 拍照/TF 卡带宽，又不消耗日常长连接开销。
+- **为何不用 mDNS 而采用 `master_addr` + 启动自注册？**
+  L1 现场设备处于同局域网/三层互通网段（无 NAT 隔离），而 `customer_desktop` 可能跨路由器访问 `master_camera`，mDNS 组播无法跨路由。通过 NVS 配置 `master_addr` + 子节点启动主动 `POST /api/v1/register`，既支持跨路由又免去在 `master_camera` 手工维护 `slave` IP 列表。
+- **为何 `master_camera` 强制使用 SD_MMC 1-bit 模式？**
+  AI-Thinker ESP32-CAM 的 GPIO4 同时连接闪光灯与 SD_MMC 4-bit 的 DATA1；采用 1-bit 模式可释放 GPIO4，防止读写 TF 卡时闪光灯闪烁。
+- **时间同步与安全边界如何取舍？**
+  仅用公网 NTP 校时，无外网时文件名以自增 `photo_id` + `uptime` 秒数兜底，由 `customer_desktop` 拉取后按本地时间重命名；局域网 HTTP 默认免密，预留可选 `X-WST-Token` 请求头按需开启校验。

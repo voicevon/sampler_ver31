@@ -1,0 +1,21 @@
+# PlatformIO
+.pio/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+
+# Android / Gradle
+.gradle/
+.kotlin/
+**/build/
+local.properties
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

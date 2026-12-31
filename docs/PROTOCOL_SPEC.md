@@ -8,7 +8,15 @@
 
 ## 一、局域网层（L1/L2）：HTTP REST + WebSocket
 
-默认由 **`master_camera`** 作为局域网服务端点（如 `http://wst-cam.local` 或静态 IP，端口 `80`）。
+默认由 **`master_camera`** 作为局域网服务端点（通过各节点 NVS/配置项中的 `master_addr` 指定 IP 或内网域名，端口 `80`，**不依赖 mDNS**）。
+
+> **可选鉴权头**：若 `master_camera` / `controller` / `slave_camera` 的 NVS 中配置了非空 `api_token`，则所有 `/api/v1/*` HTTP 请求与 `/ws/events` 握手均须携带 `X-WST-Token: <token>`（未配置时默认免密放行）。
+
+### 1.0 节点启动自注册（`controller` / `slave_camera` → `master_camera`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/api/v1/register` | 子节点连上 WiFi 后主动向 `master_addr` 报到（并可定期保活），payload：`{"role":"controller\|slave","cam_id":"cam_2","ip":"192.168.1.52","port":80,"fw":"3.1.0"}`。`master_camera` 自动更新在线表，无需手配子节点 IP。 |
 
 ### 1.1 `controller` → `master_camera`（L1 现场内部接口）
 
@@ -16,7 +24,7 @@
 |---|---|---|
 | `POST` | `/api/v1/controller/status` | `controller` 上报状态快照（或心跳）。`master_camera` 缓存最新状态、推送给 WS 客户端并桥接到公网 `up/status`。 |
 | `POST` | `/api/v1/controller/sensor` | *（可选局域网调试）* 仅局域网直连调试时上报 1Hz 热脉冲遥测至 WS；远程公网调试由 `controller` 按需直连 MQTT，不经网关转发。 |
-| `POST` | `/api/v1/controller/capture` | `controller` 触发抓拍（携带 `source: "controller"`、`channel: 1..3`、`event_id`、可选 `cam_id`，缺省或 `"all"` 表示串行拍全部镜头）。`master_camera` 拍照/拉取后落盘 TF 卡。 |
+| `POST` | `/api/v1/controller/capture` | `controller` 触发抓拍（携带 `source: "controller"`、`channel: 1..3`、可选 `cmd_id`（兼容 `event_id`）、可选 `cam_id`，缺省或 `"all"` 表示串行拍全部在线镜头）。`master_camera` 入队串行拍照/拉取后落盘 TF 卡。 |
 | `POST` | `/api/v1/controller/ack` | `controller` 返回异步指令回执（对应 `cmd_id`）。 |
 
 ### 1.1b `master_camera` ↔ `slave_camera`（多镜头拉取接口）
@@ -43,29 +51,32 @@
 
 | 方法 / 协议 | 路径 | 说明 |
 |---|---|---|
-| `WS` | `/ws/events` | 实时事件流：`status`、`photo_created`、`sensor`、`ack`、`storage_warn`。 |
+| `WS` | `ws://<master_addr>:81` | 实时事件流（最多 2 并发连接）：`status`、`photo_created`、`ack`。 |
 | `GET` | `/api/v1/sync/photos?since_id=&limit=50` | 查询尚未被桌面端归档的照片列表（按自增 `photo_id` 或时间戳游标）。 |
-| `GET` | `/api/v1/photos/{filename}` | 下载 TF 卡中的 JPEG 照片（支持 `Range` 断点续传）。 |
-| `POST` | `/api/v1/sync/photos/ack` | 桌面端逐批写入本地磁盘并 `fsync` 后确认（`{"last_photo_id": 123}` 或文件列表）；`master_camera` 校验后**立即删除** TF 卡 `archive/` 中对应文件。 |
-| `GET` | `/api/v1/sync/events?since_id=&limit=100` | 增量拉取 TF 卡 `archive/events/` 中缓存的历史状态/采样事件 JSONL。 |
-| `POST` | `/api/v1/sync/events/ack` | 桌面端落盘确认游标后，`master_camera` **立即清理**已确认日志。 |
+| `GET` | `/api/v1/photos?cam_id=&file=` | 下载 TF 卡中的 JPEG 照片（支持 `Range` 断点续传）。 |
+| `POST` | `/api/v1/sync/photos/ack` | 桌面端按 `photo_id` 升序下载、校验字节数 `== size` 并 `fsync` 后，确认连续成功的游标 `{"last_photo_id": 123}`；`master_camera` 原子更新索引后**立即删除** TF 卡 `archive/` 中对应文件。 |
+| `GET` | `/api/v1/sync/events?since_id=&limit=100` | 增量拉取 TF 卡 `archive/events/events.jsonl` 中缓存的历史状态/采样事件 JSONL（状态变化即记，相同心跳至少间隔 5 分钟归档一次）。 |
+| `POST` | `/api/v1/sync/events/ack` | 桌面端落盘确认游标 `{"last_event_id": 123}` 后，`master_camera` 原子清理已确认日志。 |
 | `POST` | `/api/v1/cmd` | 桌面端下发控制指令（`target: "controller" \| "camera" \| "all"`）。 |
 | `POST` | `/api/v1/config` | 桌面端下发采样参数。 |
 
-### 1.4 照片元数据 JSON 示例
+### 1.4 照片元数据 JSON 与时间兜底约定
+
+- 仅使用公网 **NTP** 校时；若 NTP 尚未同步，`ts_valid` 置为 `false`、`ts` 置为 `0`，同时提供 `uptime_s`（开机秒数）和单调自增 `photo_id`；文件名为 `{photo_id}_up{uptime_s}.jpg`（NTP 就绪时为 `{photo_id}_{ts}.jpg`）。
+- `customer_desktop` 拉取归档时，若 `ts_valid == false`，按桌面端本地时间重命名后永久落盘。
 
 ```json
 {
   "photo_id": 128,
   "cam_id": "cam_2",
-  "filename": "20261231_163012_cam_2_ch1.jpg",
-  "url": "/api/v1/photos/20261231_163012_cam_2_ch1.jpg",
+  "filename": "000128_1798705812.jpg",
+  "url": "/api/v1/photos?cam_id=cam_2&file=000128_1798705812.jpg",
   "size": 24576,
   "ts": 1798705812,
+  "ts_valid": true,
+  "uptime_s": 3620,
   "source": "controller",
-  "channel": 1,
-  "desktop_synced": false,
-  "cloud_synced": false
+  "channel": 1
 }
 ```
 
@@ -75,14 +86,15 @@
 
 公网端延续现有 **显式上下行四段式**，仅将原 `relay`/`sensor` 的指令目标统一收敛为 `controller`（`{station}` 仍表示站点 ID）。
 
-| 方向 | Topic | Retain | 生产者 | 消费者 | Payload 说明 |
-|---|---|---|---|---|---|
-| 下行 | `w/{station}/down/cmd` | 否 | `customer_android`、`admin_android` | `master_camera`（桥接至 `controller` 或自处理） | `{"cmd_id":"...","target":"controller\|camera\|all","action":"..."}` |
-| 下行 | `w/{station}/down/config` | 否 | `customer_android`、`admin_android` | `master_camera`（透传 `controller`） | `{"duration_min":[d1,d2,d3],"pump_sec":[p1,p2,p3]}` |
-| 上行 | `w/{station}/up/status` | **是** | `master_camera`（汇总 `controller` + 自身） | `customer_android`、`admin_android` | 站点全量状态 JSON（含 `controller` 状态、`tf_free_mb`、`desktop_online`、`pending_sync`） |
-| 上行 | `w/{station}/up/photo/{cam_id}` | **是** | `master_camera` | `customer_android`、`admin_android`（订阅 `up/photo/+`） | 每个 `cam_id` 独立 Retain 最新一张 JPEG 字节流，互不覆盖。 |
-| 上行 | `w/{station}/up/sensor` | 否 | `controller`（**仅调试期间按需直连**） | `admin_android` | 热脉冲传感器 1Hz 调试遥测 JSON（`sensor_start` 连接，`sensor_stop`/超时自动断开；平时不连公网 MQTT）。 |
-| 上行 | `w/{station}/up/ack` | 否 | `master_camera`（汇总 `controller` + 自身） | `admin_android`、`customer_android` | `{"cmd_id":"...","target":"controller\|camera","status":"ok\|accept\|error\|timeout","msg":"..."}` |
+| 方向 | Topic | QoS | Retain | 生产者 | 消费者 | Payload 说明 |
+|---|---|---|---|---|---|---|
+| 下行 | `w/{station}/down/cmd` | **1** | 否 | `customer_android`、`admin_android` | `master_camera`（桥接至 `controller` 或自处理，按 `cmd_id` 去重） | `{"cmd_id":"...","target":"controller\|camera\|all","action":"..."}` |
+| 下行 | `w/{station}/down/config` | **1** | 否 | `customer_android`、`admin_android` | `master_camera`（透传 `controller` 并回执 `up/ack`） | `{"cmd_id":"...","duration_min":[d1,d2,d3],"pump_sec":[p1,p2,p3]}` |
+| 上行 | `w/{station}/up/online` | **1** | **是** | `master_camera`（连接发 `"1"`，LWT 断线自动发 `"0"`） | `customer_android`、`admin_android` | 站点在线状态纯文本 `"1"` / `"0"`，不覆盖 `up/status` |
+| 上行 | `w/{station}/up/status` | **1** | **是** | `master_camera`（汇总 `controller` + 自身） | `customer_android`、`admin_android` | 站点全量状态 JSON（含 `controller` 状态、`slaves` 在线标记与 `age_sec`、`tf_free_mb`、`desktop_online`、`pending_sync`） |
+| 上行 | `w/{station}/up/photo/{cam_id}` | **0** | **是** | `master_camera` | `customer_android`、`admin_android`（订阅 `up/photo/+`） | 每个 `cam_id` 独立 Retain 最新一张 JPEG 实时预览流（QoS 0 避免大包占满 ESP32-CAM DRAM outbox；完整归档在 TF 卡） |
+| 上行 | `w/{station}/up/sensor` | **0** | 否 | `controller`（**仅调试期间按需直连**） | `admin_android` | 热脉冲传感器 1Hz 调试遥测 JSON（`sensor_start` 连接，`sensor_stop`/超时自动断开；平时不连公网 MQTT）。 |
+| 上行 | `w/{station}/up/ack` | **1** | 否 | `master_camera`（汇总 `controller` + 自身） | `admin_android`、`customer_android` | 单次终态回执：`{"cmd_id":"...","target":"controller\|camera\|all","status":"ok\|error\|timeout","msg":"..."}` |
 
 ### 2.1 下行 `target` 与 `action` 约定
 
@@ -101,9 +113,10 @@
 
 | 本地事件 / 接口 | 公网 MQTT Topic | 断网行为 |
 |---|---|---|
-| `POST /api/v1/controller/status` | `w/{station}/up/status` | 仅覆盖保留 `realtime/status.json` 最新快照；重连发布成功后立即删除 |
-| `POST /api/v1/controller/capture` 完成后 | `w/{station}/up/photo/{cam_id}` | 归档副本写入 `archive/photos/{cam_id}/`（等 `desktop` 取走 `ack` 删除）；实时快照覆盖 `realtime/photo_{cam_id}.jpg`，发布公网成功后立即删除 |
-| *（远程调试按需直连）* `controller` → Broker | `w/{station}/up/sensor` | 实时调试流，不经 `master_camera`、不写 TF 卡；`sensor_stop` 或超时自动断开 |
-| `POST /api/v1/controller/ack` | `w/{station}/up/ack` | 实时直发（断网仅保留最新事件或随 `status` 状态反映），不长期堆积 |
-| 公网 `down/cmd` | `POST controller /api/v1/cmd` 或本地执行 | 收到即执行并回执 `ack` |
-| 公网 `down/config` | `POST controller /api/v1/config` | 收到即转发，等待 `controller` NVS 落盘后回执 |
+| `POST /api/v1/controller/status` | `w/{station}/up/status`（QoS 1） | 仅覆盖保留 `realtime/status.json` 最新快照；重连补发并收到 Broker `PUBACK` 后删除 |
+| `POST /api/v1/controller/capture` 完成后 | `w/{station}/up/photo/{cam_id}`（QoS 0） | 归档副本写入 `archive/photos/{cam_id}/`（等 `desktop` 顺序下载校验字节数并 `ack` 后删除）；实时快照覆盖 `realtime/photo_{cam_id}.jpg`，重连发布成功后立即删除 |
+| MQTT 连接建立 / 异常断线 | `w/{station}/up/online`（QoS 1 + Retain） | 上线发 `"1"`；异常断电/断网由 Broker 触发 LWT 自动发布 `"0"` |
+| *（远程调试按需直连）* `controller` → Broker | `w/{station}/up/sensor`（QoS 0） | 实时调试流，不经 `master_camera`、不写 TF 卡；`sensor_stop` 或超时自动断开 |
+| `POST /api/v1/controller/ack` | `w/{station}/up/ack`（QoS 1） | 实时直发单次终态回执，不长期堆积 |
+| 公网 `down/cmd` | `POST controller /api/v1/cmd` 或本地执行 | 经跨线程队列入主循环、`cmd_id` 去重后执行，并回发单次终态 `up/ack`（`ok\|error\|timeout`） |
+| 公网 `down/config` | `POST controller /api/v1/config` | 经跨线程队列转发给 `controller`，按转发结果回发单次终态 `up/ack` |
