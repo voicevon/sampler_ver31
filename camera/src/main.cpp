@@ -15,6 +15,7 @@
 #include "slave_pool.h"
 #include "mqtt_bridge.h"
 #include "lan_server.h"
+#include "lan_discovery.h"
 
 // ============================================================
 //  全局运行时状态
@@ -388,21 +389,28 @@ static void on_mqtt_down(const char* topic, const uint8_t* payload, size_t len) 
 }
 
 // ============================================================
-//  Slave 定期向 master_addr 自注册（POST /api/v1/register）
+//  Slave 定期向 master 自注册（优先手工 master_addr，留空则用 UDP 自动发现）
 // ============================================================
 static void slave_register_loop(unsigned long now) {
     if (WiFi.status() != WL_CONNECTED) return;
-    if (s_slave_registered_once && (now - s_last_slave_reg_ms < SLAVE_REGISTER_INTERVAL_MS)) {
+
+    // 发现新 master 或 master IP 变更时，立即触发一次注册
+    bool master_changed = lanDiscovery.consumeMasterChanged();
+    if (!master_changed && s_slave_registered_once &&
+        (now - s_last_slave_reg_ms < SLAVE_REGISTER_INTERVAL_MS)) {
         return;
     }
-    s_last_slave_reg_ms = now;
 
-    String master = get_master_addr();
-    if (master.length() == 0) return;
+    String master;
+    if (!lanDiscovery.getMasterEndpoint(master)) {
+        return; // 等待 UDP 自动发现 master
+    }
+    s_last_slave_reg_ms = now;
 
     String url = "http://" + master + "/api/v1/register";
     WiFiClient client;
     HTTPClient http;
+    http.setConnectTimeout(SLAVE_CONNECT_TIMEOUT_MS);
     http.setTimeout(4000);
     if (!http.begin(client, url)) return;
     http.addHeader("Content-Type", "application/json");
@@ -425,7 +433,11 @@ static void slave_register_loop(unsigned long now) {
         Serial.printf("[Slave] Registered '%s' to master %s\n",
                       get_cam_id().c_str(), master.c_str());
     } else {
-        Serial.printf("[Slave] Register failed (HTTP %d), will retry.\n", code);
+        Serial.printf("[Slave] Register to %s failed (HTTP %d), will retry.\n",
+                      master.c_str(), code);
+        // 自动发现模式下若注册失败（如 master 重启换了 IP），清空旧 IP 立即重探
+        lanDiscovery.invalidateMaster();
+        s_slave_registered_once = false;
     }
 }
 
@@ -520,6 +532,7 @@ void setup() {
     };
 
     lanServer.init(s_is_master, cbs);
+    lanDiscovery.init(s_is_master);
 
     if (s_is_master) {
         s_mqtt_down_queue = xQueueCreate(8, sizeof(MqttDownMsg*));
@@ -541,6 +554,7 @@ void loop() {
     wifi_maintain_loop(now);
     status_led_loop(now);
     lanServer.loop();
+    lanDiscovery.loop(now);
 
     if (s_is_master) {
         mqttBridge.loop();

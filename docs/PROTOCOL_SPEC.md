@@ -6,17 +6,29 @@
 
 ---
 
-## 一、局域网层（L1/L2）：HTTP REST + WebSocket
+## 一、局域网层（L1/L2）：UDP 自动发现 + HTTP REST + WebSocket
 
-默认由 **`master_camera`** 作为局域网服务端点（通过各节点 NVS/配置项中的 `master_addr` 指定 IP 或内网域名，端口 `80`，**不依赖 mDNS**）。
+默认由 **`master_camera`** 作为局域网服务端点（HTTP 端口 `80`，WebSocket 端口 `81`，UDP 发现端口 `18830`）。现场路由器 R1 设为 **AP/桥接模式**（LAN 口接办公室路由器 R2、关 DHCP），与办公室 `customer_desktop` 处于同一二层网段。
+
+> **地址解析优先级**：各端配置项 `master_addr` 默认留空 `""`（启用 UDP `18830` 自动发现，停电换 IP 后数秒自动重连）；若手工填写了 IP 或内网域名，则强制直连该地址（兼容跨三层路由项目）。
 
 > **可选鉴权头**：若 `master_camera` / `controller` / `slave_camera` 的 NVS 中配置了非空 `api_token`，则所有 `/api/v1/*` HTTP 请求与 `/ws/events` 握手均须携带 `X-WST-Token: <token>`（未配置时默认免密放行）。
 
-### 1.0 节点启动自注册（`controller` / `slave_camera` → `master_camera`）
+### 1.0a 局域网自动发现（UDP 端口 `18830`，`desktop` / `slave` / `controller` 通用）
+
+| 方向 | 方式 | Payload | 说明 |
+|---|---|---|---|
+| 客户端 → `255.255.255.255:18830` | 主动探针 | `{"cmd":"discover","station":"home"}` | `slave` / `controller` 必带自身 `station` 防多套设备串台；`customer_desktop` 可带指定 `station` 或留空 `""` 扫描局域网全部站点。 |
+| `master_camera` → 请求源 `IP:Port` | 单播回复 | `{"role":"master","station":"home","cam_id":"cam_main","ip":"192.168.x.x","http":80,"ws":81,"fw":"3.1.0"}` | 仅在请求 `station` 为空或与自身一致时回复。 |
+| `master_camera` → `255.255.255.255:18830` | 定时/变 IP 信标 | 同上 | 连上 WiFi、IP 变更及每 `15s` 广播一次，方便 `desktop` / `slave` / `controller` 秒级感知新 IP 并重连。 |
+
+> **断线自愈**：当 `master_camera` 因停电重启由 R2 重新分配新 IP 时，对端一旦检测到 WS 断开或 HTTP 注册/上报失败，清空已缓存 IP 并重发 UDP 探针（或接收信标），数秒内自动切至新 IP。
+
+### 1.0b 节点启动自注册（`controller` / `slave_camera` → `master_camera`）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/api/v1/register` | 子节点连上 WiFi 后主动向 `master_addr` 报到（并可定期保活），payload：`{"role":"controller\|slave","cam_id":"cam_2","ip":"192.168.1.52","port":80,"fw":"3.1.0"}`。`master_camera` 自动更新在线表，无需手配子节点 IP。 |
+| `POST` | `/api/v1/register` | 子节点连上 WiFi 并经 UDP 发现（或手工 `master_addr`）拿到主节点地址后主动报到（并定期保活），payload：`{"role":"controller\|slave","cam_id":"cam_2","ip":"192.168.1.52","port":80,"fw":"3.1.0"}`。`master_camera` 自动更新在线表，无需手配子节点 IP。 |
 
 ### 1.1 `controller` → `master_camera`（L1 现场内部接口）
 

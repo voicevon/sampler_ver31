@@ -166,7 +166,7 @@ bool nvs_set_device_role(const String& val) {
 }
 
 bool nvs_set_cam_id(const String& val)       { return put_str_if_changed("cam_id", s_cam_id, val, false); }
-bool nvs_set_master_addr(const String& val)  { return put_str_if_changed("master_addr", s_master_addr, val, false); }
+bool nvs_set_master_addr(const String& val)  { return put_str_if_changed("master_addr", s_master_addr, val, true); }
 bool nvs_set_api_token(const String& val)    { return put_str_if_changed("api_token", s_api_token, val, true); }
 bool nvs_set_station_name(const String& val) { return put_str_if_changed("sta_name", s_station_name, val, false); }
 bool nvs_set_sta_ssid(const String& val)     { return put_str_if_changed("sta_ssid", s_sta_ssid, val, false); }

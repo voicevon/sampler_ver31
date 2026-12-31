@@ -34,7 +34,7 @@ button{margin-top:10px;padding:9px 14px;border:0;border-radius:6px;background:#1
   </div>
   <div class="row">
     <div><label>站点 ID (station)</label><input id="station"></div>
-    <div><label>Master 地址 (slave用)</label><input id="master_addr"></div>
+    <div><label>Master 地址（留空自动发现）</label><input id="master_addr" placeholder="留空即 UDP 自动发现"></div>
   </div>
   <label>局域网 API Token（留空免密）</label><input id="api_token">
   <div class="row">

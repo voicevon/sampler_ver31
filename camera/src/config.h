@@ -22,7 +22,7 @@
 // -------- 角色与节点默认配置 --------
 #define FACTORY_ROLE            "master"        // "master" 或 "slave"
 #define FACTORY_CAM_ID          "cam_main"      // 如 cam_main / cam_2 / cam_3
-#define FACTORY_MASTER_ADDR     "192.168.1.50"  // slave 注册目标（IP 或内网域名）
+#define FACTORY_MASTER_ADDR     ""              // 留空表示局域网 UDP 自动发现；填 IP/域名则强制直连（跨路由兜底）
 #define FACTORY_API_TOKEN       ""              // 留空表示局域网免密；非空时校验 X-WST-Token
 #define FACTORY_STATION_NAME    "home"          // 站点 ID，用于公网 MQTT w/{station}/...
 
@@ -36,6 +36,9 @@
 // -------- 局域网服务端口与并发限制 --------
 #define HTTP_SERVER_PORT        80
 #define WS_SERVER_PORT          81
+#define DISCOVERY_UDP_PORT      18830           // 局域网 UDP 自动发现端口（master 回复/信标，slave/controller/desktop 探针）
+#define DISCOVERY_BEACON_INTERVAL_MS 15000UL    // master 定期广播信标间隔
+#define DISCOVERY_RETRY_INTERVAL_MS  5000UL     // slave 未发现 master 时的探针重试间隔
 #define MAX_WS_CLIENTS          2   // AI-Thinker ESP32-CAM 内存安全并发上限
 #define MAX_SLAVE_CAMERAS       6   // 最多注册 6 台从摄像头
 #define SLAVE_CAPTURE_TIMEOUT_MS   8000UL

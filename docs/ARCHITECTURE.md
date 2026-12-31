@@ -13,17 +13,17 @@
 
 ```mermaid
 flowchart LR
-    subgraph Field["现场局域网 (L1)"]
+    subgraph Field["主工作区现场 (R1: AP/桥接模式，LAN口连办公室，关DHCP)"]
         Controller["controller<br/>(继电器/采样 + 热脉冲传感)"]
-        MasterCam["master_camera (TF卡)<br/>HTTP/WS 服务 + 唯一公网网关"]
-        SlaveCam["slave_camera(s) (无TF卡)<br/>仅拍照，被 master 串行拉取"]
+        MasterCam["master_camera (TF卡)<br/>HTTP/WS 服务 + UDP:18830 发现 + 唯一公网网关"]
+        SlaveCam["slave_camera(s) (无TF卡)<br/>仅拍照，UDP 自动发现并注册"]
         Controller <-->|"HTTP REST / JSON<br/>(状态、拍照触发、下行转发)"| MasterCam
         MasterCam <-->|"串行 GET /api/v1/capture<br/>流式拉取 JPEG"| SlaveCam
     end
 
-    subgraph Local["本地工作站 (L2)"]
-        Desktop["customer_desktop<br/>(永久数据中心)"]
-        MasterCam <-->|"HTTP 拉取/补传 + WS 实时推流"| Desktop
+    subgraph Local["远端办公室 (R2: 广域网路由器 + 统一 DHCP)"]
+        Desktop["customer_desktop<br/>(永久数据中心，UDP:18830 自动发现)"]
+        MasterCam <-->|"同网段二层互通<br/>UDP 发现 + HTTP 补传 + WS 实时推流"| Desktop
     end
 
     subgraph Cloud["公网层 (L3)"]
@@ -63,8 +63,9 @@ flowchart LR
 - `controller` 定期向 `master_camera` 推送最新状态快照与关键事件。
 - `master_camera` 将所有镜头的 JPEG 照片及事件记录写入 TF 卡，标记同步状态（`desktop_synced=false`、`cloud_synced=false`）。
 
-### L2：`customer_desktop` 加入（本地永久归档，支持跨路由器直连）
-- `customer_desktop` 通过配置的 `master_addr`（支持跨路由器三层直连，不依赖 mDNS）连接 `master_camera`，**彻底移除 MQTT 依赖**：
+### L2：`customer_desktop` 加入（本地永久归档，零配置自动发现）
+- 现场路由器 R1 设为 **AP/桥接模式**（网线接 LAN 口、关 DHCP），与办公室路由器 R2 及 `customer_desktop` 处于同一二层网段，无需改动客户 R2 后台，也不怕 DHCP 分配任意网段或停电重启后换 IP。
+- `customer_desktop`（以及 `slave_camera`、`controller`）默认通过 **UDP 端口 `18830`** 自动发现同 `station` 的 `master_camera`（亦保留手工配置 `master_addr` 兼容跨三层路由项目），**彻底移除 MQTT 依赖**：
   - 建立 **WebSocket**（`master` 限制并发 ≤ 2）获取实时状态与拍照事件通知；
   - 通过 **HTTP REST** 增量拉取未归档的 JPEG 照片与历史日志（若 `ts_valid=false` 则按桌面端本地时间重命名），完整写入本地磁盘并 `fsync` 后向 `master_camera` 确认游标（`ack`），触发 `master_camera` 立即删除 TF 卡 `archive/` 对应文件。
 - 现场操作员可直接通过 `customer_desktop` 下发控制与参数，由 `master_camera` 透传给 `controller`。
@@ -131,8 +132,8 @@ flowchart LR
   避免要求 `customer_desktop` 24 小时开机；且 `camera` 自带 TF 卡，天然适合承担离线缓存队列与照片上传。
 - **为何 `up/sensor` 采用“平时关闭、调试按需直连”？**
   平时保持 `master_camera` 为唯一公网网关与唯一控制入口（避免双主）；仅在 `admin_android` 下发 `sensor_start` 时，由 `controller` 使用其 NVS 中独立保存的 MQTT 凭据临时直连公网 MQTT 推 1Hz 热脉冲遥测，`sensor_stop` 或超时即断开。这样既不拖累 `master_camera` 拍照/TF 卡带宽，又不消耗日常长连接开销。
-- **为何不用 mDNS 而采用 `master_addr` + 启动自注册？**
-  L1 现场设备处于同局域网/三层互通网段（无 NAT 隔离），而 `customer_desktop` 可能跨路由器访问 `master_camera`，mDNS 组播无法跨路由。通过 NVS 配置 `master_addr` + 子节点启动主动 `POST /api/v1/register`，既支持跨路由又免去在 `master_camera` 手工维护 `slave` IP 列表。
+- **为何将现场路由器 R1 设为 AP/桥接模式，并采用 UDP `18830` 自动发现而非 mDNS？**
+  现场（WiFi）与办公室（有线 + 广域网路由器 R2）通过 R1 AP/桥接模式合并为同一二层网段，既消除两级 NAT 阻隔，又无需改动客户现有 R2 的网段/DHCP 配置。在此基础上，用 ~35 行内置 `WiFiUDP` 广播发现（端口 `18830`，按 `station` 匹配）替代 `ESPmDNS`，避免 ESP32 重连 WiFi 后 mDNS 失灵及 Windows 多网卡/Bonjour 兼容问题；同时保留手工 `master_addr` 覆盖项，兼顾跨三层路由或无办公室路由器（R1 独立路由）的特殊项目。
 - **为何 `master_camera` 强制使用 SD_MMC 1-bit 模式？**
   AI-Thinker ESP32-CAM 的 GPIO4 同时连接闪光灯与 SD_MMC 4-bit 的 DATA1；采用 1-bit 模式可释放 GPIO4，防止读写 TF 卡时闪光灯闪烁。
 - **时间同步与安全边界如何取舍？**
